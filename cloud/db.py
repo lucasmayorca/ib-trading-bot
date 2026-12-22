@@ -87,8 +87,22 @@ def init_db():
         """)
 
 
+def _new_bridge_token():
+    """Token del bridge que nunca empieza con '-'.
+
+    token_urlsafe usa el alfabeto base64url, que incluye '-'. Un token que
+    arranca con guion se pasa como `--token -Abc...` y argparse lo toma por
+    una opcion: "argument --token: expected one argument", y el bridge no
+    llega ni a conectarse (pasa ~1 de cada 64 tokens).
+    """
+    while True:
+        token = secrets.token_urlsafe(32)
+        if not token.startswith("-"):
+            return token
+
+
 def create_user(email, hashed_password):
-    token = secrets.token_urlsafe(32)
+    token = _new_bridge_token()
     with db() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -120,7 +134,7 @@ def get_user_by_token(token):
 
 
 def regenerate_token(user_id):
-    token = secrets.token_urlsafe(32)
+    token = _new_bridge_token()
     with db() as conn:
         cur = conn.cursor()
         cur.execute(

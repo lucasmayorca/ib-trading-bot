@@ -105,7 +105,7 @@ SERVER="$1"
 TOKEN="$2"
 PORT="${3:-7497}"
 
-exec ib-bridge --server "$SERVER" --token "$TOKEN" --ib-port "$PORT"
+exec ib-bridge --server "$SERVER" --token="$TOKEN" --ib-port "$PORT"
 LAUNCHER
 chmod +x "$INSTALL_DIR/run-bridge.sh"
 

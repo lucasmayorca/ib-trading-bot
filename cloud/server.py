@@ -1829,7 +1829,7 @@ if [ -z "$1" ] || [ -z "$2" ]; then
     echo "Uso: ./run-bridge.sh SERVER_URL BRIDGE_TOKEN [IB_PORT]"
     exit 1
 fi
-python -m bridge.main --server "$1" --token "$2" --ib-port "${{3:-7497}}"
+python -m bridge.main --server "$1" --token="$2" --ib-port "${{3:-7497}}"
 LAUNCHER
 chmod +x run-bridge.sh
 
@@ -1932,7 +1932,7 @@ echo  Puerto 7497 = paper trading, 7496 = live
 echo  Presiona Ctrl+C para detener.
 echo.
 
-python -m bridge.main --server {server_url} --token {token}
+python -m bridge.main --server {server_url} --token={token}
 
 pause
 '''
@@ -2020,7 +2020,7 @@ echo -e "  Puerto 7497 = paper trading"
 echo -e "  Presiona Ctrl+C para detener."
 echo ""
 
-python -m bridge.main --server "$SERVER" --token "$TOKEN"
+python -m bridge.main --server "$SERVER" --token="$TOKEN"
 
 echo ""
 echo "  Bridge detenido. Presiona Enter para cerrar..."
