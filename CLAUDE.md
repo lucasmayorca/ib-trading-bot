@@ -311,6 +311,19 @@ here, not raw `signal`, since INMINENTE/VIRANDO/ZONA labels can be directional w
   (2) si el stack se construye con el contenedor oculto/ancho 0, `fitContent` se pierde y queda el
   barSpacing default anclado a la derecha (80% del panel vacío a la izquierda) — `_scRefitIfDegenerate`
   (llamado desde `_scEqualize`) lo detecta y re-encuadra sin tocar zoom/pan legítimos.
+- **La fila del escáner NO trae el chart (2026-12, `chart_lite` + `/api/chart/<sym>`)**. Cada fila de
+  `/api/data`/`/api/etf-data` mandaba el chart entero (~350 KB: 1.253 barras de OHLC+MACD+RSI+Koncorde+5
+  medias), **~38 MB por refresco por pestaña**, armados y serializados dentro del loop de gevent del cloud.
+  Ahora la fila lleva `lite` (`vista_web.chart_lite`, compartida por local y cloud): últimos 252 cierres
+  (sparklines 30D/1A, Δ vs cierre previo), solo los `*_val` de las medias (columnas MA, sort, resumen), cola
+  de 20 RSI, `has_pe` y una firma `v` (`chart_version`: largo|última fecha|último cierre). El chart completo
+  se pide al expandir: `_chartGate(sym, rerender)` → `_ensureChart` (GET `/api/chart/<sym>?v=`, cache JS por
+  firma, se invalida sola cuando cambia la vela viva) y `_chartFor` lo lee **primero**. Pasan por el gate los
+  **6** stacks (escáner acciones/ETF, recs acciones/ETF, cartera, pendientes): las tarjetas también dibujaban
+  desde el chart de la fila — su payload propio trae solo 90 velas pre-sliceadas. Medido en producción:
+  `/api/data` 38 MB / 4,2 s → **584 KB / 0,56 s**; `/api/chart/AAPL` 369 KB / 0,3 s. Regla: **ningún
+  consumidor JS nuevo puede leer `r.chart` de una fila** — si necesita algo de la serie, o va a `lite` (y se
+  agrega a `chart_lite`) o pasa por `_chartFor` tras el gate. Tests: `tests/test_chart_lite.py`.
 - **Frecuencia de velas por ventana** (`SC_INTRADAY`/`SC_DAILY_BARS` en el JS): ALL/5Y/1Y/3M → **diario**
   (ya no semanal — `toWeekly` se retiró; con LW el detalle renderiza ~1300 velas diarias sin problema),
   1M → 1h, 1W → 30min, 1D → 15min. Intradía vía `/api/bars/<sym>/<1h|30m|15m>` ("4h" legado): IB si está
