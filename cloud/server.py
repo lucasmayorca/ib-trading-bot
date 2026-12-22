@@ -33,6 +33,7 @@ import enrichment
 import market_pulse
 import signals as _signals   # solo para signals.TURN_LAG (ventana del giro)
 import valuation
+import offhub
 import option_position
 import option_strategy
 
@@ -125,15 +126,26 @@ def to_json(obj):
 # snapshot it to Postgres (debounced, off the hot path) and restore it on
 # boot, so a restarted server serves last-known data instead of blank tabs.
 _persist_timers = {}       # user_id -> pending gevent greenlet
+_persist_running = set()   # user_ids con un guardado EN CURSO (no matarlo)
+_persist_dirty = set()     # llego una mutacion mientras se guardaba
 _PERSIST_DEBOUNCE = 20     # seconds; trailing write after the last mutation
+_PERSIST_CHUNK_MIN = 20    # un dict con mas entradas que esto se serializa de a una
 
 
 def schedule_persist(user_id):
     """Debounced snapshot of a user's store. Rapid batches during a scan keep
     rescheduling, so only ONE write lands ~20s after the last mutation —
     capturing the complete cycle instead of hammering the DB per batch. Runs
-    in a gevent greenlet and never raises into the caller."""
+    in a gevent greenlet and never raises into the caller.
+
+    Un guardado que YA arranco no se mata: se marca `dirty` y se reprograma al
+    terminar. Matarlo a mitad de la escritura (que corre en un hilo nativo y
+    sigue igual) dejaria dos escrituras en vuelo que pueden llegar en desorden
+    y pisar el snapshot nuevo con el viejo."""
     try:
+        if user_id in _persist_running:
+            _persist_dirty.add(user_id)
+            return
         old = _persist_timers.get(user_id)
         if old is not None:
             old.kill(block=False)
@@ -144,22 +156,56 @@ def schedule_persist(user_id):
         print(f"[PERSIST] schedule failed for user {user_id}: {e}", flush=True)
 
 
+def _store_json_chunked(store, yield_fn=None):
+    """El mismo JSON que `to_json(snapshot)`, armado de a una entrada.
+
+    Serializar el store entero de una vez (~200 analisis con 5 años de grafico,
+    decenas de MB, con `_clean` recursivo en Python) congelaba el loop de gevent
+    ~5 s en cada guardado — medido en produccion: un pico de 5-7 s en /health
+    cada 5 minutos, 20 s despues de cada envio de cartera del bridge.
+
+    Cada entrada se limpia y serializa ENTERA sin ceder el control (bajo gevent
+    eso la hace atomica frente a los handlers del socket: queda consistente), y
+    entre entradas `yield_fn` libera el loop. Las entradas pueden ser de
+    instantes apenas distintos; para un snapshot de recuperacion alcanza.
+    """
+    yield_fn = yield_fn or (lambda: None)
+    parts = []
+    for k, v in list(store.items()):
+        if str(k).startswith("bars_"):
+            continue   # cache de charts on-demand: grande y se vuelve a pedir
+        if isinstance(v, dict) and len(v) > _PERSIST_CHUNK_MIN:
+            inner = []
+            for ik, iv in list(v.items()):
+                inner.append(json.dumps(_clean({ik: iv}))[1:-1])
+                yield_fn()
+            body = "{" + ", ".join(inner) + "}"
+            parts.append(json.dumps(_clean({k: None}))[1:-len("null}")] + body)
+        else:
+            parts.append(json.dumps(_clean({k: v}))[1:-1])
+            yield_fn()
+    return "{" + ", ".join(parts) + "}"
+
+
 def _do_persist(user_id):
     _persist_timers.pop(user_id, None)
+    _persist_running.add(user_id)
     try:
         store = user_data.get(user_id)
         if not store:
             return
-        # Drop the per-symbol on-demand chart cache (bars_*): large and
-        # re-fetchable. Keep analysis / etf / portfolio — the tab content.
-        # json.dumps doesn't yield greenlets, so this is atomic vs. the
-        # socket handlers under gevent's cooperative scheduler.
-        snapshot = {k: v for k, v in store.items() if not str(k).startswith("bars_")}
-        payload = to_json(snapshot)
-        db.save_user_store(user_id, payload)
+        payload = _store_json_chunked(store, yield_fn=lambda: gevent.sleep(0))
+        # psycopg2 no es cooperativo: la escritura (decenas de MB) va en un
+        # hilo nativo y el greenlet la espera sin frenar el servidor.
+        offhub.run(db.save_user_store, user_id, payload)
         print(f"[PERSIST] Saved store for user {user_id} ({len(payload) // 1024} KB)", flush=True)
     except Exception as e:
         print(f"[PERSIST] save failed for user {user_id}: {e}", flush=True)
+    finally:
+        _persist_running.discard(user_id)
+        if user_id in _persist_dirty:
+            _persist_dirty.discard(user_id)
+            schedule_persist(user_id)
 
 
 def _restore_stores():
