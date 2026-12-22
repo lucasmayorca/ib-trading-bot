@@ -2484,8 +2484,10 @@ def test_pedir_el_panel_y_dibujarlo_salen_de_la_misma_fuente():
     assert "_chartFor(" in linea[0], linea[0]
     # y nadie puede reconstruir el chart a mano otra vez
     assert "if(!ch&&rec.chart_ohlc)" not in h
-    # los 5 stacks que dibujan toman el chart del helper
-    assert h.count("let ch=_chartFor(") == 4
+    # los 6 stacks que dibujan (escaner acciones/ETF, recs acciones/ETF,
+    # cartera y pendientes) toman el chart del helper — desde 2026-12 tambien
+    # los dos escaneres, porque la fila ya no trae el chart (ver chart_lite)
+    assert h.count("let ch=_chartFor(") == 6
 
 
 def test_los_cuatro_stacks_de_accion_piden_el_panel_con_su_simbolo():

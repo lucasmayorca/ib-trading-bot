@@ -659,7 +659,7 @@ def index():
 @app.route("/api/data")
 @login_required
 def api_data():
-    from vista_web import compute_top3, universe_items, audit_universe
+    from vista_web import compute_top3, universe_items, audit_universe, chart_lite
 
     store = get_user_store(request.user_id)
     analysis = store.get("analysis", {})
@@ -689,7 +689,7 @@ def api_data():
             "price": float(sig.get("price", 0)),
             "dollar_vol": float(sig.get("dollar_vol", 0)),
             "values": sig.get("values", {}),
-            "chart": sig.get("chart"),
+            "lite": chart_lite(sig.get("chart")),
             "pattern": sig.get("pattern"),
             "fib": sig.get("fib"),
             "candles": sig.get("candles"),
@@ -728,7 +728,7 @@ def api_data():
 @app.route("/api/etf-data")
 @login_required
 def api_etf_data():
-    from vista_web import compute_top3, universe_items, audit_universe
+    from vista_web import compute_top3, universe_items, audit_universe, chart_lite
 
     store = get_user_store(request.user_id)
     etf_analysis = store.get("etf_analysis", {})
@@ -758,7 +758,7 @@ def api_etf_data():
             "price": float(sig.get("price", 0)),
             "dollar_vol": float(sig.get("dollar_vol", 0)),
             "values": sig.get("values", {}),
-            "chart": sig.get("chart"),
+            "lite": chart_lite(sig.get("chart")),
             "pattern": sig.get("pattern"),
             "fib": sig.get("fib"),
             "candles": sig.get("candles"),
@@ -814,6 +814,24 @@ def api_market_pulse():
 
 
 _bars_cache = {}   # (symbol, period) -> {"data": ..., "ts": float}
+
+
+@app.route("/api/chart/<path:symbol>")
+@login_required
+def api_chart(symbol):
+    """El chart COMPLETO de un simbolo, bajo demanda (las filas de /api/data
+    solo traen `lite` — ver vista_web.chart_lite). Busca en los dos universos:
+    desde split_held un ETF en cartera vive en etf_analysis."""
+    from vista_web import chart_version
+    store = get_user_store(request.user_id)
+    sig = (store.get("analysis") or {}).get(symbol) or \
+        (store.get("etf_analysis") or {}).get(symbol)
+    chart = (sig or {}).get("chart")
+    if not chart:
+        return jsonify({"error": "sin analisis", "symbol": symbol}), 404
+    return Response(to_json({"symbol": symbol, "chart": chart,
+                             "v": chart_version(chart)}),
+                    mimetype="application/json")
 
 
 @app.route("/api/bars/<symbol>/<period>")

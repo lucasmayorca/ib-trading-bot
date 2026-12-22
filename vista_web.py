@@ -10,7 +10,7 @@ Uso:
 import json
 import math
 import numpy as np
-from flask import Flask, Response
+from flask import Flask, Response, jsonify
 from ibapi.client import EClient
 from ibapi.wrapper import EWrapper
 from ibapi.contract import Contract
@@ -1004,6 +1004,45 @@ def _is_stale_analysis(data, cutoff):
         return False
     a = _analysis_as_of(data)
     return bool(a) and a < cutoff
+
+
+LITE_CLOSES = 252   # el sparkline 1A usa 252 cierres; 30D y el Δ del precio, los ultimos
+LITE_RSI = 20       # drawRsiSpark dibuja los ultimos 20
+
+
+def chart_version(chart):
+    """Firma del chart: cambia cuando cambia la serie (vela nueva o vela viva
+    que se movio). El JS cachea el chart completo por esta firma."""
+    ohlc = (chart or {}).get("ohlc") or []
+    if not ohlc:
+        return ""
+    last = ohlc[-1] or {}
+    return f"{len(ohlc)}|{last.get('time')}|{last.get('close')}"
+
+
+def chart_lite(chart):
+    """Lo que la TABLA del escaner usa del chart, sin los 5 años de series.
+
+    Cada fila de /api/data y /api/etf-data mandaba el chart entero (~350 KB:
+    ohlc, MACD, RSI, Koncorde y 5 medias, 1.253 barras cada una), o sea
+    ~38 MB por refresco por pestaña, armados y serializados dentro del loop
+    de gevent del cloud (~1,7 s de servidor tomado por llamada). La tabla
+    solo lee los ultimos cierres (precio y sparklines 30D/1A), el valor
+    ACTUAL de cada media (columnas y sort) y una cola de RSI; el chart
+    completo se pide al expandir (`/api/chart/<sym>`, `_ensureChart` en JS).
+    """
+    chart = chart or {}
+    ohlc = chart.get("ohlc") or []
+    mas = chart.get("mas") or {}
+    rsi = chart.get("rsi") or []
+    pe = chart.get("pe") or {}
+    return {
+        "closes": [(b or {}).get("close") for b in ohlc[-LITE_CLOSES:]],
+        "mas": {k: v for k, v in mas.items() if str(k).endswith("_val")},
+        "rsi": list(rsi[-LITE_RSI:]),
+        "has_pe": bool(pe.get("vals")),
+        "v": chart_version(chart),
+    }
 
 
 def universe_items(cache, universe=None):
@@ -4671,6 +4710,7 @@ function renderPortAnalCharts(sym,rec,pos,period){
   let bar=document.getElementById('portanal_pb_'+key);
   if(bar)bar.querySelectorAll('.rec-period-btn').forEach(b=>b.classList.toggle('active',b.dataset.p===period));
 
+  if(_chartGate(usym,()=>renderPortAnalCharts(sym,rec,pos,_portAnalPeriods[key]||period)))return;
   let ch=_chartFor(usym,rec);
 
   scRenderStack({key:'port_'+key,symbol:usym,chart:ch,period:period,
@@ -4920,6 +4960,7 @@ function renderPortPendCharts(sym,rec,p,period){
   _portPendPeriods[sym]=period;
   let bar=document.getElementById('portpend_pb_'+sym);
   if(bar)bar.querySelectorAll('.rec-period-btn').forEach(b=>b.classList.toggle('active',b.dataset.p===period));
+  if(_chartGate(sym,()=>renderPortPendCharts(sym,rec,p,_portPendPeriods[sym]||period)))return;
   let ch=_chartFor(sym,rec);
   scRenderStack({key:'pend_'+sym,symbol:sym,chart:ch,period:period,
     decorate:_portAnalDecorate(rec,p,ch),heights:{candle:380,ind:124},
@@ -5102,7 +5143,7 @@ function fsym(sym,r){
 function fpx(r){
   if(!r||r.price==null)return'<span class="px-cell"><b>---</b></span>';
   let sub='',t='Ultimo precio';
-  let o=r.chart?r.chart.ohlc:null;
+  let o=_liteOhlc(r);
   if(o&&o.length>=2){
     let prev=o[o.length-2].close,last=o[o.length-1].close;
     // El precio grande puede ser la cotizacion EN VIVO (get_rt_price pisa
@@ -5282,7 +5323,7 @@ function fma(mas,key,price){
 }
 // Mini linea de tendencia (sparkline SVG) de los ultimos N cierres.
 function _trendCloses(r,n){
-  let o=r&&r.chart?r.chart.ohlc:null;
+  let o=_liteOhlc(r);
   if(!o||o.length<2)return null;
   let k=Math.min(n||30,o.length);
   return o.slice(-k).map(b=>b.close).filter(v=>v!=null&&!isNaN(v));
@@ -5339,7 +5380,7 @@ function _matchesSearch(sym,r,q){
 
 function _getSortVal(r,col){
   if(!r)return null;
-  let mas=r.chart?r.chart.mas:{};
+  let mas=(_liteMas(r)||{});
   let vals=r.values||{};
   let konc=vals.koncorde||{};
   switch(col){
@@ -6017,6 +6058,7 @@ function _chartFor(sym,rec){
   try{
     let f=(_data&&_data.results)?_data.results[sym]:null;
     if(!f&&_etfData&&_etfData.results)f=_etfData.results[sym];
+    let cc=_cachedChart(sym);if(cc)return cc;
     if(f&&f.chart)return f.chart;
     if(rec&&rec.chart)return rec.chart;
     if(rec&&rec.chart_ohlc)return {ohlc:rec.chart_ohlc,mas:rec.chart_mas||{},
@@ -6025,7 +6067,60 @@ function _chartFor(sym,rec){
   }catch(e){}
   return null;
 }
-function _hasPE(sym,rec){try{let c=_chartFor(sym,rec);return !!(c&&c.pe&&c.pe.vals&&c.pe.vals.length);}catch(e){return false;}}
+function _hasPE(sym,rec){try{let c=_chartFor(sym,rec);if(c&&c.pe&&c.pe.vals&&c.pe.vals.length)return true;
+  let l=_liteOf(_rowFor(sym));return !!(l&&l.has_pe);}catch(e){return false;}}
+
+// === CHART BAJO DEMANDA (2026-12) ===
+// Las filas de /api/data y /api/etf-data ya NO traen el chart: mandarlo eran
+// ~350 KB por simbolo, ~38 MB por refresco por pestaña, armados dentro del
+// loop de gevent del cloud (~1,7 s de servidor tomado por llamada). La fila
+// trae `lite` (ultimos cierres, valor actual de las medias, cola de RSI, si
+// tiene P/E y una firma `v`) y el chart completo se pide al expandir, se
+// cachea por firma y alimenta a `_chartFor` — los 6 stacks lo leen de ahi.
+let _chartCache={},_chartReq={},_chartTried={};
+function _rowFor(sym){
+  let f=(_data&&_data.results)?_data.results[sym]:null;
+  if(!f&&_etfData&&_etfData.results)f=_etfData.results[sym];
+  return f||null;
+}
+function _rowVer(sym){let f=_rowFor(sym);return f&&f.lite?(f.lite.v||''):null;}
+function _cachedChart(sym){
+  let c=_chartCache[sym];if(!c)return null;
+  let v=_rowVer(sym);if(v&&c.v!==v)return null;   // la serie cambio: refetch
+  return c.chart;
+}
+function _ensureChart(sym){
+  let c=_cachedChart(sym);if(c)return Promise.resolve(c);
+  if(_chartReq[sym])return _chartReq[sym];
+  let v=_rowVer(sym)||'';
+  let pr=fetch('/api/chart/'+encodeURIComponent(sym)+'?v='+encodeURIComponent(v))
+    .then(r=>r.ok?r.json():null)
+    .then(j=>{if(j&&j.chart){_chartCache[sym]={chart:j.chart,v:j.v||v};return j.chart;}return null;})
+    .catch(()=>null)
+    .finally(()=>{delete _chartReq[sym];});
+  _chartReq[sym]=pr;return pr;
+}
+// true = el chart se esta pidiendo y `again` re-dibuja cuando llegue. Si el
+// simbolo no tiene fila en el escaner (no hay de donde pedirlo) o ya se
+// intento para esta firma y fallo, deja seguir con lo que haya (el payload
+// propio de la tarjeta), en vez de quedar en blanco o reintentar en loop.
+function _chartGate(sym,again){
+  if(_cachedChart(sym)||!_rowFor(sym))return false;
+  let v=_rowVer(sym);
+  if(_chartTried[sym]===v)return false;
+  _ensureChart(sym).then(()=>{_chartTried[sym]=v;again();});
+  return true;
+}
+function _liteOf(r){
+  if(!r)return null;
+  if(r.lite)return r.lite;
+  let ch=r.chart;if(!ch)return null;   // server viejo: deriva lo mismo del chart
+  return {closes:(ch.ohlc||[]).slice(-252).map(b=>b?b.close:null),mas:ch.mas||{},
+    rsi:(ch.rsi||[]).slice(-20),has_pe:!!(ch.pe&&ch.pe.vals&&ch.pe.vals.length),v:''};
+}
+function _liteOhlc(r){let l=_liteOf(r);return l&&l.closes?l.closes.map(c=>({close:c})):null;}
+function _liteMas(r){let l=_liteOf(r);return l?(l.mas||null):null;}
+function _liteRsi(r){let l=_liteOf(r);return l&&l.rsi&&l.rsi.length?l.rsi:null;}
 
 function scStackHTML(key,legendHTML,opts){
   opts=opts||{};
@@ -6042,9 +6137,11 @@ function scStackHTML(key,legendHTML,opts){
 
 /* === RENDER CHARTS FOR A DETAIL === */
 function renderDetailCharts(idx,sym,period){
-  if(!_data)return;let r=_data.results[sym];if(!r||!r.chart)return;
-  scRenderStack({key:'scan_'+idx,symbol:sym,chart:r.chart,period:period,
-    decorate:{priceLines:_patternPriceLines(r),lines:_figDrawLines(r.pattern).concat(_fibDrawLines(r.fib)),markers:_figDrawMarkers(r.pattern,r.chart.ohlc).concat(_candleMarkers(r.candles,r.chart.ohlc)).sort((a,b)=>a.time<b.time?-1:1),labels:_figLabels(r.pattern).concat(_fibLabels(r.fib)),candleBoxes:_candleBoxes(r.candles,r.chart.ohlc,r.signal_label)},heights:{candle:300,ind:106},getPeriod:()=>_periods[idx]});
+  if(!_data)return;let r=_data.results[sym];if(!r)return;
+  if(_chartGate(sym,()=>renderDetailCharts(idx,sym,_periods[idx]||period)))return;
+  let ch=_chartFor(sym,r);if(!ch||!ch.ohlc)return;
+  scRenderStack({key:'scan_'+idx,symbol:sym,chart:ch,period:period,
+    decorate:{priceLines:_patternPriceLines(r),lines:_figDrawLines(r.pattern).concat(_fibDrawLines(r.fib)),markers:_figDrawMarkers(r.pattern,ch.ohlc).concat(_candleMarkers(r.candles,ch.ohlc)).sort((a,b)=>a.time<b.time?-1:1),labels:_figLabels(r.pattern).concat(_fibLabels(r.fib)),candleBoxes:_candleBoxes(r.candles,ch.ohlc,r.signal_label)},heights:{candle:300,ind:106},getPeriod:()=>_periods[idx]});
   _charts[idx]=1;
 }
 
@@ -6518,6 +6615,7 @@ function renderRecDetailCharts(idx,rec,period){
   let bar=document.getElementById('rec_pb_'+idx);
   if(bar){bar.querySelectorAll('.rec-period-btn').forEach(b=>{b.classList.toggle('active',b.dataset.p===period);});}
 
+  if(_chartGate(sym,()=>renderRecDetailCharts(idx,rec,_recPeriods[idx]||period)))return;
   let ch=_chartFor(sym,rec);
 
   scRenderStack({key:'rec_'+idx,symbol:sym,chart:ch,period:period,
@@ -6720,7 +6818,7 @@ function buildTechSummary(r){
   let parts=[];
   let alerts=[];
   let rsi=r.values?r.values.rsi:null;
-  let mas=r.chart?r.chart.mas:null;
+  let mas=_liteMas(r);
   let mh=r.values&&r.values.macd?r.values.macd.hist:null;
   let ml=r.values&&r.values.macd?r.values.macd.macd:null;
   let price=r.price||0;
@@ -6891,7 +6989,7 @@ function _renderStockList(data){
       let mh=r.values&&r.values.macd?r.values.macd.hist:null;
       let rv=r.values?r.values.rsi:null;
       let km=r.values&&r.values.koncorde?r.values.koncorde.marron:null;
-      let mas=r.chart?r.chart.mas:null;
+      let mas=_liteMas(r);
 
       let ts=buildTechSummary(r);
 
@@ -6980,9 +7078,10 @@ function _renderStockList(data){
     let sparkIdx=0;
     for(let sym of sorted){
       let r=entries[sym];
-      if(r&&r.chart&&r.chart.rsi){
+      let _lr=_liteRsi(r);
+      if(_lr){
         let rsi=r.values?r.values.rsi:null;
-        if(rsi!=null)drawRsiSpark('spark_'+sparkIdx,r.chart.rsi,rsi);
+        if(rsi!=null)drawRsiSpark('spark_'+sparkIdx,_lr,rsi);
       }
       sparkIdx++;
     }
@@ -7091,7 +7190,7 @@ setInterval(loadPulse,REFRESH_MS);
 
 function _getEtfSortVal(r,col){
   if(!r)return null;
-  let mas=r.chart?r.chart.mas:{};
+  let mas=(_liteMas(r)||{});
   let vals=r.values||{};
   let konc=vals.koncorde||{};
   switch(col){
@@ -7162,9 +7261,11 @@ function setEtfPeriod(idx,sym,p){
 function destroyEtfDetailCharts(idx){scDestroy(_scReg['etf_'+idx]);_scReg['etf_'+idx]=null;delete _etfCharts[idx];}
 
 function renderEtfDetailCharts(idx,sym,period){
-  if(!_etfData)return;let r=_etfData.results[sym];if(!r||!r.chart)return;
-  scRenderStack({key:'etf_'+idx,symbol:sym,chart:r.chart,period:period,
-    decorate:{priceLines:_patternPriceLines(r),lines:_figDrawLines(r.pattern).concat(_fibDrawLines(r.fib)),markers:_figDrawMarkers(r.pattern,r.chart.ohlc).concat(_candleMarkers(r.candles,r.chart.ohlc)).sort((a,b)=>a.time<b.time?-1:1),labels:_figLabels(r.pattern).concat(_fibLabels(r.fib)),candleBoxes:_candleBoxes(r.candles,r.chart.ohlc,r.signal_label)},heights:{candle:300,ind:106},getPeriod:()=>_etfPeriods[idx]});
+  if(!_etfData)return;let r=_etfData.results[sym];if(!r)return;
+  if(_chartGate(sym,()=>renderEtfDetailCharts(idx,sym,_etfPeriods[idx]||period)))return;
+  let ch=_chartFor(sym,r);if(!ch||!ch.ohlc)return;
+  scRenderStack({key:'etf_'+idx,symbol:sym,chart:ch,period:period,
+    decorate:{priceLines:_patternPriceLines(r),lines:_figDrawLines(r.pattern).concat(_fibDrawLines(r.fib)),markers:_figDrawMarkers(r.pattern,ch.ohlc).concat(_candleMarkers(r.candles,ch.ohlc)).sort((a,b)=>a.time<b.time?-1:1),labels:_figLabels(r.pattern).concat(_fibLabels(r.fib)),candleBoxes:_candleBoxes(r.candles,ch.ohlc,r.signal_label)},heights:{candle:300,ind:106},getPeriod:()=>_etfPeriods[idx]});
   _etfCharts[idx]=1;
 }
 
@@ -7415,7 +7516,7 @@ function _renderEtfList(data){
       let mh=r.values&&r.values.macd?r.values.macd.hist:null;
       let rv=r.values?r.values.rsi:null;
       let km=r.values&&r.values.koncorde?r.values.koncorde.marron:null;
-      let mas=r.chart?r.chart.mas:null;
+      let mas=_liteMas(r);
 
       let ts=buildTechSummary(r);
 
@@ -7528,6 +7629,7 @@ function renderEtfRecDetailCharts(idx,rec,period){
   let bar=document.getElementById('etf_rec_pb_'+idx);
   if(bar){bar.querySelectorAll('.rec-period-btn').forEach(b=>{b.classList.toggle('active',b.dataset.p===period);});}
 
+  if(_chartGate(sym,()=>renderEtfRecDetailCharts(idx,rec,_etfRecPeriods[idx]||period)))return;
   let ch=_chartFor(sym,rec);
 
   scRenderStack({key:'etfrec_'+idx,symbol:sym,chart:ch,period:period,
@@ -8989,7 +9091,7 @@ def api_data():
             "price": float(price),
             "dollar_vol": float(sig.get("dollar_vol", 0)),
             "values": sig.get("values", {}),
-            "chart": sig.get("chart"),
+            "lite": chart_lite(sig.get("chart")),
             "pattern": sig.get("pattern"),
             "fib": sig.get("fib"),
             "candles": sig.get("candles"),
@@ -9064,7 +9166,7 @@ def api_etf_data():
             "price": float(price),
             "dollar_vol": float(sig.get("dollar_vol", 0)),
             "values": sig.get("values", {}),
-            "chart": sig.get("chart"),
+            "lite": chart_lite(sig.get("chart")),
             "pattern": sig.get("pattern"),
             "fib": sig.get("fib"),
             "candles": sig.get("candles"),
@@ -9287,6 +9389,20 @@ def api_spy_pulse():
     market_pulse.py, cache 10 min. Server-side puro (yfinance), con o sin TWS.
     No confundir con /api/market-pulse (quotes + sentimiento del briefing)."""
     return Response(to_json(market_pulse.get_market_pulse()),
+                    mimetype="application/json")
+
+
+@flask_app.route("/api/chart/<path:symbol>")
+def api_chart(symbol):
+    """El chart COMPLETO de un simbolo del escaner (acciones o ETFs), bajo
+    demanda: las filas de /api/data solo traen `lite` (ver chart_lite)."""
+    with update_lock:
+        sig = analysis_cache.get(symbol) or etf_analysis_cache.get(symbol)
+    chart = (sig or {}).get("chart")
+    if not chart:
+        return jsonify({"error": "sin analisis", "symbol": symbol}), 404
+    return Response(to_json({"symbol": symbol, "chart": chart,
+                             "v": chart_version(chart)}),
                     mimetype="application/json")
 
 
