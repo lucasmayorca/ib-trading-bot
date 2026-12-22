@@ -678,6 +678,38 @@ def safe_emit(sio, event, data, server_url=None, authenticated=None, retries=8, 
     return False
 
 
+CONNECT_BACKOFF_S = (5, 10, 20, 30, 60)
+
+
+def connect_with_retry(sio, server_url, sleep=time.sleep, max_attempts=None):
+    """Conexion INICIAL al servidor, reintentando hasta que responda.
+
+    La reconexion automatica de socketio.Client solo actua sobre una conexion
+    que ya existio: si el primer connect() falla, lanza y listo. Y el caso
+    normal de ese fallo no es una URL mal escrita sino el servidor
+    redeployando (Railway devuelve 502 unos segundos mientras arranca la
+    version nueva): cortar el proceso ahi obligaba a relanzarlo a mano cada
+    vez que un deploy coincidia con el arranque. Espera creciente hasta 60s;
+    Ctrl+C lo corta. Devuelve la cantidad de intentos.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            sio.connect(server_url)
+            if attempt > 1:
+                log(f"Conectado al servidor tras {attempt} intentos", G)
+            return attempt
+        except Exception as e:
+            if max_attempts is not None and attempt >= max_attempts:
+                raise
+            wait = CONNECT_BACKOFF_S[min(attempt - 1, len(CONNECT_BACKOFF_S) - 1)]
+            log(f"No se pudo conectar al servidor (intento {attempt}): {e}", R)
+            log(f"Reintentando en {wait}s — si persiste, verifica la URL del servidor "
+                "(Ctrl+C para cancelar)", Y)
+            sleep(wait)
+
+
 def run_bridge(server_url, bridge_token, ib_host="127.0.0.1", ib_port=7497):
     log(f"Conectando a TWS en {ib_host}:{ib_port}...", C)
     ib_app = BridgeIB()
@@ -778,10 +810,9 @@ def run_bridge(server_url, bridge_token, ib_host="127.0.0.1", ib_port=7497):
 
     log(f"Conectando al servidor: {server_url}", C)
     try:
-        sio.connect(server_url)
-    except Exception as e:
-        log(f"No se pudo conectar al servidor: {e}", R)
-        log("Verifica que la URL del servidor sea correcta", Y)
+        connect_with_retry(sio, server_url)
+    except KeyboardInterrupt:
+        log("Cancelado", Y)
         ib_app.disconnect()
         sys.exit(1)
 
