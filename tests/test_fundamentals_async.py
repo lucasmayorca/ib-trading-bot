@@ -88,3 +88,32 @@ def test_compute_top3_no_llama_a_yfinance_en_el_request():
     src = vw.compute_top3.__code__.co_names
     assert "_fetch_fundamentals" not in src
     assert "_refresh_fundamentals_async" in src
+
+
+# ── offhub: los workers de fondo corren en hilos del SO ─────────────────────
+
+def test_offhub_sin_gevent_es_threading_de_siempre():
+    import offhub
+    assert not offhub.gevent_patched()
+    hecho = threading.Event()
+    offhub.start_thread(hecho.set)
+    assert hecho.wait(2)
+    lock = offhub.native_lock()
+    with lock:
+        assert lock.locked()
+    assert offhub.run(lambda a, b: a + b, 2, 3) == 5
+
+
+def test_workers_de_fondo_no_lanzan_greenlets():
+    """Con gevent, threading.Thread es un greenlet: yfinance adentro congela el
+    servidor entero. enrichment y valuation tienen que usar offhub."""
+    import inspect
+    import enrichment
+    import valuation
+    for mod in (enrichment, valuation):
+        src = inspect.getsource(mod.start_background)
+        assert "threading.Thread" not in src, mod.__name__
+        assert "offhub.start_thread" in src, mod.__name__
+        assert "time.sleep(" not in src, mod.__name__
+    assert "time.sleep(" not in inspect.getsource(enrichment._market_loop)
+    assert "time.sleep(" not in inspect.getsource(enrichment._wallst_loop)

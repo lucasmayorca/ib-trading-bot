@@ -29,6 +29,7 @@ import yfinance as yf
 import portfolio
 import options_lab
 import enrichment
+import offhub
 import patterns
 import valuation
 import market_pulse
@@ -641,35 +642,9 @@ FUNDAMENTALS_TTL_S = 3600
 _fund_inflight = set()   # simbolos con una descarga en curso (no duplicarla)
 
 
-def _gevent_patched():
-    """True si el proceso corre bajo gevent con `threading` parcheado (cloud)."""
-    try:
-        from gevent import monkey
-        return monkey.is_module_patched("threading")
-    except ImportError:
-        return False
-
-
 def _off_hub(fn, *args, wait=True):
-    """Corre `fn` FUERA del loop de gevent cuando el proceso esta parcheado.
-
-    yfinance >= 1.x habla HTTP por `curl_cffi`, una extension en C que gevent
-    no puede volver cooperativa: llamada desde un greenlet congela el servidor
-    ENTERO hasta que vuelve (medido: el loop no corrio ni una vez durante 3
-    `Ticker.info`; desde el threadpool, pausa maxima de 55 ms). Con los
-    fundamentals en frio eso eran ~30 s de cloud tomado — todos los usuarios,
-    todos los endpoints y la ingesta del bridge. El threadpool nativo de
-    gevent corre en un hilo del SO y libera el GIL durante el I/O de curl.
-    Sin gevent (local) llama directo o en un thread daemon.
-    """
-    if _gevent_patched():
-        import gevent
-        res = gevent.get_hub().threadpool.spawn(fn, *args)
-        return res.get() if wait else None
-    if wait:
-        return fn(*args)
-    threading.Thread(target=fn, args=args, daemon=True).start()
-    return None
+    """yfinance fuera del loop de gevent (cloud) — ver `offhub.py` por que."""
+    return offhub.run(fn, *args, wait=wait)
 
 
 def _stale_fundamentals(symbols, now=None):

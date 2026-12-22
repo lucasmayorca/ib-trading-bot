@@ -2608,7 +2608,9 @@ def test_el_warmer_reintenta_rapido_si_el_universo_esta_vacio():
             return 0.0
 
     reloj, real = _Reloj(), V.time
+    real_sleep = V.offhub.sleep
     V.time = reloj
+    V.offhub.sleep = reloj.sleep    # las esperas del warmer pasan por offhub
     try:
         V.start_background(lambda: [], persist_path=None)
         assert reloj.listo.wait(5), "el warmer no completo dos pasadas"
@@ -2616,6 +2618,7 @@ def test_el_warmer_reintenta_rapido_si_el_universo_esta_vacio():
     finally:
         reloj.parar.set()
         V.time = real
+        V.offhub.sleep = real_sleep
 
 
 def test_el_estado_del_cache_de_EPS_se_puede_ver_desde_afuera():
@@ -2729,7 +2732,9 @@ def test_el_warmer_guarda_DE_A_POCO_no_solo_al_final():
     universo = [f"__T{i}__" for i in range(V.PERSIST_CADA * 2 + 3)]
     cortes = []
     real_time, real_fetch = V.time, V.fetch_into_cache
+    real_sleep = V.offhub.sleep
     V.time = reloj
+    V.offhub.sleep = reloj.sleep    # las esperas del warmer pasan por offhub
     V.fetch_into_cache = lambda sym: bajados.append(sym)
     try:
         V.start_background(lambda: list(universo), persist_path=None,
@@ -2744,6 +2749,7 @@ def test_el_warmer_guarda_DE_A_POCO_no_solo_al_final():
     finally:
         reloj.parar.set()
         V.time, V.fetch_into_cache = real_time, real_fetch
+        V.offhub.sleep = real_sleep
 
 
 def test_no_guarda_dos_veces_el_ultimo_tramo():
@@ -2768,7 +2774,9 @@ def test_no_guarda_dos_veces_el_ultimo_tramo():
 
     r = _R()
     real_time, real_fetch = V.time, V.fetch_into_cache
+    real_sleep = V.offhub.sleep
     V.time = r
+    V.offhub.sleep = r.sleep    # las esperas del warmer pasan por offhub
     V.fetch_into_cache = lambda sym: bajados.append(sym)
     try:
         V.start_background(lambda: [f"__E{i}__" for i in range(V.PERSIST_CADA)],
@@ -2779,6 +2787,7 @@ def test_no_guarda_dos_veces_el_ultimo_tramo():
     finally:
         r.parar.set()
         V.time, V.fetch_into_cache = real_time, real_fetch
+        V.offhub.sleep = real_sleep
 
 
 def test_ninguna_lectura_de_la_db_indexa_la_fila_por_numero():

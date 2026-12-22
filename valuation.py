@@ -60,6 +60,8 @@ import os
 import threading
 import time
 
+import offhub
+
 LAG_ANUAL_D = 60          # solo para el camino yfinance, que no trae `filed`
 LAG_TRIM_D = 45
 SEC_UA = "ib-trading-bot (contacto: lucas.mayorca@r2capital.co)"   # la SEC lo exige
@@ -71,7 +73,7 @@ TTL_S = 7 * 24 * 3600          # el EPS solo cambia cuando hay balance
 MIN_PUNTOS_BANDA = 120         # ~6 meses de ruedas para que un cuartil signifique algo
 CACHE_FILE = "valuation_cache.json"
 
-_lock = threading.Lock()
+_lock = offhub.native_lock()   # se toma desde el loop Y desde el hilo nativo
 _mem = {}                      # sym -> {"ts": epoch, "pts": [[iso, eps], ...]}
 _persist_path = None
 
@@ -149,7 +151,7 @@ def _sec_quarters(symbol):
         except Exception:
             pass
         finally:
-            time.sleep(0.12)          # la SEC pide <=10 req/s
+            offhub.sleep(0.12)        # la SEC pide <=10 req/s
     if not rows:
         return []
 
@@ -604,16 +606,18 @@ def start_background(symbols_getter, persist_path=None, rate_s=0.6, on_save=None
                     fetch_into_cache(s)
                     if i % PERSIST_CADA == 0:
                         _flush()
-                    time.sleep(rate_s)
+                    offhub.sleep(rate_s)
                 if pend:
                     if len(pend) % PERSIST_CADA:
                         _flush()
                     print(f"[VAL] EPS actualizado: {len(pend)} simbolos", flush=True)
             except Exception as e:
                 print(f"[VAL] loop: {type(e).__name__} {e}", flush=True)
-            time.sleep(espera)
+            offhub.sleep(espera)
 
-    threading.Thread(target=_loop, daemon=True).start()
+    # Hilo del SO, no greenlet: yfinance/SEC bajo gevent congelaban el servidor
+    # entero mientras bajaban (ver offhub.py).
+    offhub.start_thread(_loop)
 
 
 def cache_state():

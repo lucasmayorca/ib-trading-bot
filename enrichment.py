@@ -28,6 +28,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+import offhub
+
 MARKET_TTL = 15 * 60      # refresco de beta/RS/RVOL (descarga batcheada)
 WALLST_TTL = 24 * 3600    # refresco por simbolo de analistas/insiders/short
 FETCH_PAUSE = 0.6         # rate-limit entre simbolos del fetch Wall Street
@@ -39,9 +41,9 @@ RVOL_WINDOW = 20          # ruedas del promedio de volumen
 _NY = ZoneInfo("America/New_York")
 
 _market_metrics = {}      # {sym: {"beta":..,"rs30":..,"rvol":..}}
-_market_lock = threading.Lock()
+_market_lock = offhub.native_lock()
 _wallst_cache = {}        # {sym: {"ts":..,"an_mean":..,...}}
-_wallst_lock = threading.Lock()
+_wallst_lock = offhub.native_lock()
 _persist_path = None
 _started = False
 
@@ -266,12 +268,12 @@ def _market_loop(symbols_getter):
             syms = symbols_getter() or []
             if syms:
                 refresh_market_metrics(syms)
-                time.sleep(MARKET_TTL)
+                offhub.sleep(MARKET_TTL)
             else:
-                time.sleep(30)  # universo todavia vacio (boot)
+                offhub.sleep(30)  # universo todavia vacio (boot)
         except Exception as e:
             print(f"[ENRICH] market loop error: {e}", flush=True)
-            time.sleep(60)
+            offhub.sleep(60)
 
 
 def _wallst_loop(symbols_getter):
@@ -291,14 +293,14 @@ def _wallst_loop(symbols_getter):
                     fetched += 1
                 except Exception:
                     pass
-                time.sleep(FETCH_PAUSE)
+                offhub.sleep(FETCH_PAUSE)
             if fetched:
                 print(f"[ENRICH] wall street: {fetched} simbolos actualizados", flush=True)
                 _persist()
-            time.sleep(120)
+            offhub.sleep(120)
         except Exception as e:
             print(f"[ENRICH] wallst loop error: {e}", flush=True)
-            time.sleep(120)
+            offhub.sleep(120)
 
 
 def start_background(symbols_getter, persist_path=None):
@@ -314,8 +316,10 @@ def start_background(symbols_getter, persist_path=None):
     _started = True
     _persist_path = persist_path
     _load_persisted()
-    threading.Thread(target=_market_loop, args=(symbols_getter,), daemon=True).start()
-    threading.Thread(target=_wallst_loop, args=(symbols_getter,), daemon=True).start()
+    # Hilos del SO, no greenlets: yfinance bajo gevent congela el servidor
+    # entero mientras baja (ver offhub.py).
+    offhub.start_thread(_market_loop, symbols_getter)
+    offhub.start_thread(_wallst_loop, symbols_getter)
     print("[ENRICH] threads de enriquecimiento iniciados", flush=True)
 
 
