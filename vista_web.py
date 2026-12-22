@@ -637,15 +637,87 @@ def etf_analysis_loop():
 #  TOP 3 RECOMMENDATIONS ENGINE
 # ══════════════════════════════════════════════════════════════
 
+FUNDAMENTALS_TTL_S = 3600
+_fund_inflight = set()   # simbolos con una descarga en curso (no duplicarla)
+
+
+def _gevent_patched():
+    """True si el proceso corre bajo gevent con `threading` parcheado (cloud)."""
+    try:
+        from gevent import monkey
+        return monkey.is_module_patched("threading")
+    except ImportError:
+        return False
+
+
+def _off_hub(fn, *args, wait=True):
+    """Corre `fn` FUERA del loop de gevent cuando el proceso esta parcheado.
+
+    yfinance >= 1.x habla HTTP por `curl_cffi`, una extension en C que gevent
+    no puede volver cooperativa: llamada desde un greenlet congela el servidor
+    ENTERO hasta que vuelve (medido: el loop no corrio ni una vez durante 3
+    `Ticker.info`; desde el threadpool, pausa maxima de 55 ms). Con los
+    fundamentals en frio eso eran ~30 s de cloud tomado — todos los usuarios,
+    todos los endpoints y la ingesta del bridge. El threadpool nativo de
+    gevent corre en un hilo del SO y libera el GIL durante el I/O de curl.
+    Sin gevent (local) llama directo o en un thread daemon.
+    """
+    if _gevent_patched():
+        import gevent
+        res = gevent.get_hub().threadpool.spawn(fn, *args)
+        return res.get() if wait else None
+    if wait:
+        return fn(*args)
+    threading.Thread(target=fn, args=args, daemon=True).start()
+    return None
+
+
+def _stale_fundamentals(symbols, now=None):
+    now = time.time() if now is None else now
+    return [s for s in symbols
+            if now - (fundamentals_cache.get(s) or {}).get("ts", 0) >= FUNDAMENTALS_TTL_S]
+
+
 def _fetch_fundamentals(symbols):
-    """Fetch fundamental data for top candidates using yfinance.
-    Cached with 1-hour TTL to avoid redundant API calls."""
+    """Baja fundamentals (yfinance) de los simbolos vencidos y ESPERA.
+
+    Cache con TTL de 1 hora. Bajo gevent la descarga corre en un hilo nativo
+    (`_off_hub`): el request que espera se bloquea, el servidor no.
+    """
+    stale = _stale_fundamentals(symbols)
+    if stale:
+        _off_hub(_fetch_fundamentals_now, stale)
+
+
+def _refresh_fundamentals_async(symbols):
+    """Pide en segundo plano los fundamentals vencidos y vuelve YA.
+
+    Para `compute_top3`, que corre en cada `/api/data`: bajar 4 endpoints de
+    yfinance por candidato DENTRO del request hacia que la primera carga
+    despues de un deploy (cache vacio), la de cada hora y la que trae un
+    simbolo nuevo al top tardaran ~30 s con el escaner en "Analizando...".
+    Mientras tanto se usa lo que haya en cache (aunque este vencido) y la
+    tesis sale sin la linea de fundamentals: el siguiente refresco la trae.
+    """
+    pend = [s for s in _stale_fundamentals(symbols) if s not in _fund_inflight]
+    if not pend:
+        return
+    _fund_inflight.update(pend)
+
+    def _job():
+        try:
+            _fetch_fundamentals_now(pend)
+        finally:
+            _fund_inflight.difference_update(pend)
+
+    _off_hub(_job, wait=False)
+
+
+def _fetch_fundamentals_now(symbols):
+    """La descarga en si, sin chequeo de TTL ni manejo de hilos."""
     global fundamentals_cache
     now = time.time()
     for sym in symbols:
-        cached = fundamentals_cache.get(sym)
-        if cached and now - cached.get("ts", 0) < 3600:
-            continue  # fresh enough
         try:
             ticker = yf.Ticker(sym)
             info = ticker.info or {}
@@ -2706,7 +2778,7 @@ def compute_top3(cache, min_target_pct=None, universe=None):
     # Fetch fundamentals only for top candidates (not all 100)
     top_syms = [sym for sym, _, _, _ in scored[:top_n + 3]]
     try:
-        _fetch_fundamentals(top_syms)
+        _refresh_fundamentals_async(top_syms)
     except Exception as e:
         print(f"  Fundamentals fetch error: {e}")
 
